@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KaleStudio • Canlı Yayın & Sohbet İzleyici</title>
+  <style>
+    :root { --bg: #0d0e15; --panel: #141724; --cyan: #00f5d4; --gold: #ffd700; --fg: #e8eaf2; --muted: #8a8fa8; }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--fg); display: flex; flex-direction: column; min-height: 100vh; }
+    header { background: var(--panel); padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; border-bottom: 1px solid #232942; }
+    h1 { margin: 0; font-size: 16px; color: var(--cyan); margin-right: auto; }
+    input, select, button { background: var(--bg); color: var(--fg); border: 1px solid #2a2f45; border-radius: 6px; padding: 7px 11px; font-size: 13px; }
+    button { background: var(--cyan); color: #090b10; font-weight: 700; border: none; cursor: pointer; }
+    button:hover { background: var(--gold); }
+    main { flex: 1; display: grid; grid-template-columns: 1fr 340px; gap: 14px; padding: 14px; }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    .stage { background: #05060a; border: 1px solid #232942; border-radius: 10px; display: flex; align-items: center; justify-content: center; position: relative; min-height: 480px; overflow: hidden; }
+    #videoImg { max-width: 100%; max-height: 82vh; object-fit: contain; display: none; }
+    #placeholder { color: var(--muted); text-align: center; padding: 24px; }
+    .chatbox { background: var(--panel); border: 1px solid #232942; border-radius: 10px; display: flex; flex-direction: column; padding: 12px; }
+    #log { flex: 1; overflow-y: auto; font-size: 13px; line-height: 1.5; margin-bottom: 10px; min-height: 260px; }
+    .msg b { color: var(--cyan); }
+    .row { display: flex; gap: 6px; }
+    .row input { flex: 1; }
+    .badge { position: absolute; top: 12px; left: 12px; background: rgba(13,14,21,0.82); border: 1px solid var(--cyan); padding: 4px 10px; border-radius: 999px; font-size: 12px; color: var(--cyan); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🎬 KaleStudio Canlı Test İzleyici</h1>
+    <input id="hubUrl" value="ws://localhost:8088" style="width:200px" title="Yerel veya Özel Medya Hub URL" />
+    <input id="streamId" value="kalestudio_live" style="width:165px" placeholder="Yayın ID" />
+    <select id="viewFmt">
+      <option value="pc">16:9 PC Ekranı (_pc)</option>
+      <option value="mob">9:16 Mobil Ekranı</option>
+    </select>
+    <button onclick="connectStream()">▶ Yayına Bağlan</button>
+  </header>
+  <main>
+    <div class="stage">
+      <div class="badge" id="statusBadge">Hazır • Bağlan'a tıklayın</div>
+      <div id="placeholder">KaleStudio açıkken <b>▶ Yayına Bağlan</b> butonuna basın.<br/>Hem görüntü hem 44.1 kHz canlı ses hem sohbet anında başlar.</div>
+      <img id="videoImg" alt="Live Stream" />
+    </div>
+    <div class="chatbox">
+      <div style="font-weight:700;color:var(--gold);margin-bottom:8px;">💬 Canlı Sohbet</div>
+      <div id="log"></div>
+      <div class="row">
+        <input id="nick" value="Misafir" style="max-width:95px" placeholder="Ad" />
+        <input id="chatTxt" placeholder="Mesaj yaz..." onkeydown="if(event.key==='Enter')sendChat()" />
+        <button onclick="sendChat()">Gönder</button>
+      </div>
+    </div>
+  </main>
+  <script>
+    let vws = null, aws = null, cws = null, audioCtx = null, nextPlayTime = 0, prevUrl = null;
+    function setBadge(t) { document.getElementById("statusBadge").textContent = t; }
+    function addLog(sender, text) {
+      const el = document.getElementById("log");
+      const d = document.createElement("div");
+      d.className = "msg";
+      const b = document.createElement("b");
+      b.textContent = sender + ": ";
+      d.appendChild(b);
+      d.appendChild(document.createTextNode(text));
+      el.appendChild(d);
+      el.scrollTop = el.scrollHeight;
+    }
+    function connectStream() {
+      [vws, aws, cws].forEach(s => { try { if (s) s.close(); } catch (_) {} });
+      const base = document.getElementById("hubUrl").value.trim().replace(/\/+$/, "");
+      const sid = document.getElementById("streamId").value.trim() || "kalestudio_live";
+      const targetSid = document.getElementById("viewFmt").value === "pc" ? (sid + "_pc") : sid;
+
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      nextPlayTime = audioCtx.currentTime;
+
+      vws = new WebSocket(`${base}/ws/watch/${encodeURIComponent(targetSid)}`);
+      vws.binaryType = "blob";
+      vws.onopen = () => setBadge(`🔴 CANLI • ${targetSid}`);
+      vws.onmessage = (ev) => {
+        const url = URL.createObjectURL(ev.data);
+        const img = document.getElementById("videoImg");
+        img.src = url;
+        img.style.display = "block";
+        document.getElementById("placeholder").style.display = "none";
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        prevUrl = url;
+      };
+      vws.onclose = () => setBadge("Bağlantı kapandı");
+
+      aws = new WebSocket(`${base}/ws/audio_listen/${encodeURIComponent(sid)}`);
+      aws.binaryType = "arraybuffer";
+      aws.onmessage = (ev) => {
+        const i16 = new Int16Array(ev.data);
+        if (!i16.length) return;
+        const buf = audioCtx.createBuffer(1, i16.length, 44100);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768.0;
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+        if (nextPlayTime < now) nextPlayTime = now + 0.04;
+        src.start(nextPlayTime);
+        nextPlayTime += buf.duration;
+      };
+
+      cws = new WebSocket(`${base}/ws/channel/${encodeURIComponent(sid)}?username=Izleyici`);
+      cws.onmessage = (ev) => {
+        try {
+          const m = JSON.parse(ev.data);
+          if (m.type === "chat" || m.type === "message") addLog(m.sender || "İzleyici", m.text || "");
+        } catch (_) {}
+      };
+    }
+    function sendChat() {
+      const inp = document.getElementById("chatTxt");
+      const txt = inp.value.trim();
+      const nick = document.getElementById("nick").value.trim() || "Misafir";
+      if (!txt || !cws || cws.readyState !== 1) return;
+      cws.send(JSON.stringify({ type: "chat", sender: nick, text: txt }));
+      addLog(nick, txt);
+      inp.value = "";
+    }
+  </script>
+</body>
+</html>

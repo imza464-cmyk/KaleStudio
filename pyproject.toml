@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kalestudio"
+version = "2.5.0"
+description = "Next-generation dual-canvas (9:16 + 16:9) broadcast studio with GPU NVENC, crash-proof fMP4, RTMP Simulcast, and KaleNet P2P."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "Pillow>=10.2.0",
+    "mss>=9.0.1",
+    "opencv-python>=4.9.0",
+    "sounddevice>=0.4.6",
+    "websockets>=12.0",
+    "av>=12.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pyinstaller>=6.0.0"]
+
+[project.gui-scripts]
+kalestudio = "kalestudio.main:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,28 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Build & PyInstaller artifacts
+build/
+dist/
+*.spec
+*.exe
+
+# Local recordings, clips & snapshots
+recordings/
+*.mp4
+*.avi
+*.flv
+*.mkv
+*.pcm
+*.wav
+
+# User profiles, logs & local secrets
+.env
+*.local.*
+*secret*
+studio_profile.json
+crash.log
+*.log

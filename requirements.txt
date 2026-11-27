@@ -1,0 +1,7 @@
+numpy>=1.26.0
+Pillow>=10.2.0
+mss>=9.0.1
+opencv-python>=4.9.0
+sounddevice>=0.4.6
+websockets>=12.0
+av>=12.0.0

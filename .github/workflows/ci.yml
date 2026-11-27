@@ -1,0 +1,39 @@
+name: KaleStudio CI & Windows Release Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pyinstaller
+
+      - name: Run 9-Gate Functional & Privacy Hygiene Suite
+        run: pytest -v
+
+      - name: Build Standalone KaleStudio.exe
+        run: python scripts/build_exe.py
+
+      - name: Upload KaleStudio.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KaleStudio-Windows-x64
+          path: dist/KaleStudio.exe
+          if-no-files-found: error
