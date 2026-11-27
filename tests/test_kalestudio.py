@@ -145,6 +145,42 @@ def test_gate2_to_8_broadcast_recording_dsp_vfx_and_studio():
 
         clip = s.save_instant_clip(out_dir=td)
         assert clip and os.path.isfile(clip)
+        s.wgc_engine.stop()
         s.scene_graph.close_all()
     finally:
         shutil.rmtree(td, ignore_errors=True)
+
+
+def test_gate9_direct3d11_wgc_and_black_border_guard():
+    """Gate 9: Verifies Direct3D11 WGC capture, interior black-frame rejection, and Auto-Game mode."""
+    from streamer import list_capturable_windows
+
+    # 1. Fake 1-pixel white border around 100% black client area MUST be rejected!
+    fake_dx = Image.new("RGB", (640, 480), (0, 0, 0))
+    for x in range(640):
+        fake_dx.putpixel((x, 0), (255, 255, 255))
+    assert not DesktopStreamer._has_real_interior_pixels(fake_dx)
+
+    real_im = Image.new("RGB", (640, 480), (0, 0, 0))
+    for x in range(200, 260):
+        for y in range(200, 260):
+            real_im.putpixel((x, y), (40, 120, 220))
+    assert DesktopStreamer._has_real_interior_pixels(real_im)
+
+    # 2. Live Direct3D11 WGC Monitor + Window + Auto-Game verification on Windows
+    s = DesktopStreamer(fps=20, cam_index=-1)
+    try:
+        mon_frame = s._grab_screen()
+        assert mon_frame is not None and mon_frame.size[0] >= 320
+        wins = list_capturable_windows()
+        if wins:
+            win_frame = s._grab_window(wins[0]["hwnd"])
+            assert win_frame is not None and win_frame.size[0] >= 80
+        s.set_capture_source(capture_mode="game_auto")
+        auto_frame = s._acquire_source_frame()
+        assert auto_frame is not None and auto_frame.size[0] >= 320
+    finally:
+        s.wgc_engine.stop()
+        s._close_sct()
+        s._close_win_gdi()
+

@@ -7,8 +7,10 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
+    import obs_pro_engine
+
+    obs_pro_engine.enable_per_monitor_dpi_v2()
     import kalenet_bridge  # noqa: F401
-    import obs_pro_engine  # noqa: F401
     from streamer import _bind_input_desktop
 
     _bind_input_desktop()

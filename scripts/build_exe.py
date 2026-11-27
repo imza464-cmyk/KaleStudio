@@ -36,6 +36,8 @@ def build_exe() -> str:
         "--windowed",
         "--paths",
         PKG_DIR,
+        "--collect-all",
+        "windows_capture",
         "--name",
         "KaleStudio",
         "--distpath",

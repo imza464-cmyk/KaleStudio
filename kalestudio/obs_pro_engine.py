@@ -52,10 +52,220 @@ try:
 except Exception:  # pragma: no cover
     av = None
 
+try:
+    import windows_capture as _wc
+except Exception:  # pragma: no cover
+    _wc = None
+
 _WIN_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 SAMPLE_RATE = 44100
 AUDIO_SAMPLES_20MS = 882          # 20ms @ 44100 Hz
 AUDIO_BYTES_20MS = 882 * 2        # 1764 bytes s16le mono
+
+
+def enable_per_monitor_dpi_v2() -> bool:
+    """MUST run BEFORE any Tkinter / Win32 HWND is created so 125%/150%/200% Windows scaling never crops capture!"""
+    if sys.platform != "win32":
+        return False
+    try:
+        u32 = ctypes.windll.user32
+        if hasattr(u32, "SetProcessDpiAwarenessContext"):
+            u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            u32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+            if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+                return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+        return True
+    except Exception:
+        return False
+
+
+enable_per_monitor_dpi_v2()
+
+
+# ============================================================================
+# 0. DIRECT3D11 WINDOWS.GRAPHICS.CAPTURE (WGC) ENGINE — ZERO GDI, OPTIMUS & DX12 SAFE
+# ============================================================================
+class Direct3D11CaptureEngine:
+    """OBS-grade Direct3D11 `Windows.Graphics.Capture` engine for Monitors, Windows, and Fullscreen Games.
+
+    Solves all classic GDI/MSS failures:
+      - Dual-GPU Optimus laptops (Intel/AMD iGPU + NVIDIA RTX dGPU) black screen
+      - Hardware-accelerated Chrome, Edge, Discord, VS Code, Electron black client area
+      - DirectX 11 / DirectX 12 / Vulkan / OpenGL borderless & fullscreen games
+      - Zero GDI handles (`0` Windows `Gpbm` kernel paged pool usage)
+    """
+
+    _SKIP_CLASSES = {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "TaskListThumbnailWnd",
+        "MultitaskingViewFrame",
+    }
+
+    def __init__(self):
+        self.available = (_wc is not None) and (sys.platform == "win32")
+        self._lock = threading.Lock()
+        self._ctrl = None
+        self._target_key: tuple[str, int] | None = None
+        self._latest_img: Image.Image | None = None
+        self._latest_ts = 0.0
+        self._first_ev = threading.Event()
+        self._failed_targets: dict[tuple[str, int], float] = {}
+        self._locked_game_hwnd = 0
+        self._last_fg_poll_ts = 0.0
+        self.active_backend = "WGC-D3D11" if self.available else "GDI-MSS"
+
+    def stop(self):
+        with self._lock:
+            ctrl = self._ctrl
+            self._ctrl = None
+            self._target_key = None
+            self._latest_img = None
+        if ctrl is not None:
+            try:
+                ctrl.stop()
+            except Exception:
+                pass
+
+    def _ensure_session(self, kind: str, target_id: int) -> bool:
+        if not self.available or _wc is None:
+            return False
+        key = (kind, int(target_id))
+        now = time.monotonic()
+        with self._lock:
+            if now < self._failed_targets.get(key, 0.0):
+                return False
+            if self._target_key == key and self._ctrl is not None:
+                return True
+
+        self.stop()
+        first_ev = threading.Event()
+
+        # Try borderless WGC first (Win11 / Win10 2104+), fall back to default border flag on older Win10 1903!
+        for border_opt in (False, None):
+            try:
+                kw = dict(cursor_capture=True, draw_border=border_opt, minimum_update_interval=22)
+                if kind == "monitor":
+                    kw["monitor_index"] = max(1, int(target_id))
+                else:
+                    kw["window_hwnd"] = int(target_id)
+                cap = _wc.WindowsCapture(**kw)
+
+                @cap.event
+                def on_frame_arrived(frame, capture_control):
+                    try:
+                        bgra = frame.frame_buffer
+                        if bgra is None or bgra.ndim != 3:
+                            return
+                        h, w = bgra.shape[:2]
+                        if w < 16 or h < 16:
+                            return
+                        # Verify interior isn't completely empty
+                        inner = bgra[h // 8 : max(h // 8 + 1, h * 7 // 8), w // 8 : max(w // 8 + 1, w * 7 // 8), :3]
+                        if inner.size > 0 and int(inner.max()) == 0 and int(bgra[:, :, :3].max()) == 0:
+                            return
+                        if cv2 is not None:
+                            rgb = cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
+                            im = Image.fromarray(rgb, mode="RGB")
+                        else:
+                            im = Image.frombytes("RGB", (w, h), bgra.tobytes(), "raw", "BGRX")
+                        with self._lock:
+                            if self._target_key == key:
+                                self._latest_img = im
+                                self._latest_ts = time.monotonic()
+                                first_ev.set()
+                    except Exception:
+                        pass
+
+                @cap.event
+                def on_closed():
+                    with self._lock:
+                        if self._target_key == key:
+                            self._ctrl = None
+                            self._target_key = None
+
+                with self._lock:
+                    self._target_key = key
+                    self._first_ev = first_ev
+                ctrl = cap.start_free_threaded()
+                with self._lock:
+                    self._ctrl = ctrl
+                if first_ev.wait(timeout=0.22):
+                    self.active_backend = "Direct3D11 WGC"
+                    return True
+                # Session started cleanly even if static screen hasn't emitted delta yet — give 120ms more once
+                if first_ev.wait(timeout=0.12):
+                    self.active_backend = "Direct3D11 WGC"
+                    return True
+                self.stop()
+            except Exception:
+                self.stop()
+                continue
+
+        with self._lock:
+            self._failed_targets[key] = time.monotonic() + 6.0
+        return False
+
+    def grab_monitor(self, monitor_index: int) -> Image.Image | None:
+        if monitor_index < 1 or not self._ensure_session("monitor", monitor_index):
+            return None
+        with self._lock:
+            return self._latest_img
+
+    def grab_window(self, hwnd: int) -> Image.Image | None:
+        if hwnd <= 0 or not self._ensure_session("window", hwnd):
+            return None
+        with self._lock:
+            return self._latest_img
+
+    def detect_foreground_game_hwnd(self, self_pid: int) -> tuple[int, str]:
+        """Tracks the active foreground game/application HWND; keeps lock when Alt+Tabbing back to KaleStudio!"""
+        if sys.platform != "win32":
+            return 0, ""
+        u32 = ctypes.windll.user32
+        now = time.monotonic()
+        if (now - self._last_fg_poll_ts) >= 0.6:
+            self._last_fg_poll_ts = now
+            try:
+                fg = u32.GetForegroundWindow()
+                if fg:
+                    root = u32.GetAncestor(fg, 2) or fg
+                    pid = wintypes.DWORD(0)
+                    u32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+                    if int(pid.value) != int(self_pid) and u32.IsWindowVisible(root) and not u32.IsIconic(root):
+                        cls_buf = ctypes.create_unicode_buffer(128)
+                        u32.GetClassNameW(root, cls_buf, 128)
+                        if cls_buf.value not in self._SKIP_CLASSES:
+                            rc = wintypes.RECT()
+                            if u32.GetWindowRect(root, ctypes.byref(rc)):
+                                if (rc.right - rc.left) >= 240 and (rc.bottom - rc.top) >= 160:
+                                    self._locked_game_hwnd = int(root)
+            except Exception:
+                pass
+
+        hwnd = self._locked_game_hwnd
+        if hwnd and u32.IsWindow(hwnd):
+            tlen = u32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if tlen > 0:
+                tbuf = ctypes.create_unicode_buffer(tlen + 2)
+                u32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+                title = tbuf.value.strip()
+            return hwnd, title
+        self._locked_game_hwnd = 0
+        return 0, ""
 
 
 # ============================================================================

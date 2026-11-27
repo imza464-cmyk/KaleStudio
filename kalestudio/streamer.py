@@ -35,6 +35,8 @@ try:
 except ImportError:
     from kalestudio import obs_pro_engine
 
+obs_pro_engine.enable_per_monitor_dpi_v2()
+
 # KURAL #11 / YASAK #3: numpy / cv2 içe aktarılmadan ÖNCE zorunlu (CommitCharge şişmesini önler).
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
@@ -48,7 +50,7 @@ _shared_hdesk = None
 
 
 def _bind_input_desktop():
-    """Yakalama iş parçacığını tekil paylaşımlı aktif masaüstüne bağlar (0 handle sızıntısı, gerçek ekran yakalama)."""
+    """Yalnızca gerektiğinde salt-okunur (DESKTOP_READOBJECTS=0x0001) masaüstü bağlamı kurar."""
     global _shared_hdesk
     if sys.platform != "win32":
         return
@@ -60,7 +62,7 @@ def _bind_input_desktop():
                 u32.OpenInputDesktop.restype = wintypes.HANDLE
                 u32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
                 u32.SetThreadDesktop.restype = wintypes.BOOL
-                _shared_hdesk = u32.OpenInputDesktop(0, False, 0x01FF)
+                _shared_hdesk = u32.OpenInputDesktop(0, False, 0x0001)
         if _shared_hdesk:
             u32.SetThreadDesktop(_shared_hdesk)
     except Exception:
@@ -102,7 +104,7 @@ CAM_FPS = 25
 SYN_W, SYN_H = 320, 240
 
 LAYOUT_MODES = ("dual", "pc_fullscreen", "mobile_fit", "mobile_crop")
-CAPTURE_MODES = ("monitor", "window", "region", "camera_only", "image")
+CAPTURE_MODES = ("monitor", "game_auto", "window", "region", "camera_only", "image")
 SCENE_MODES = ("live", "chatting", "starting", "brb", "privacy", "ending")
 COLOR_PRESETS = ("Normal", "Canlı (Vibrant)", "Siberpunk Neon", "Sinematik", "Siyah-Beyaz")
 AUDIO_MODES = ("mix", "loopback", "mic", "off")
@@ -606,6 +608,9 @@ class DesktopStreamer:
         self.fmp4_recorder = obs_pro_engine.CrashProofRecorder(self.governor, lambda t: self.on_status(t))
         self.replay_buffer = obs_pro_engine.InstantReplayBuffer(30, lambda t: self.on_status(t))
         self.simulcast = obs_pro_engine.SimulcastRtmpEngine(self.governor, lambda t: self.on_status(t))
+        self.wgc_engine = obs_pro_engine.Direct3D11CaptureEngine()
+        self._tls_sct = threading.local()
+        self._grab_fail_streak = 0
         self.on_chat = _noop      # (sender, text, is_tip)
         self.on_tip = _noop       # (sender, gift_name, emoji, cost, streamer_share)
         self.on_viewers = _noop   # (count)
@@ -739,7 +744,10 @@ class DesktopStreamer:
                            target_window_title=None, crop_rect=None, custom_image_path=None):
         """OBS yayın kaynağını (monitör / pencere / bölge / sadece kamera / görsel) canlı değiştirir."""
         if capture_mode is not None:
-            self.capture_mode = capture_mode if capture_mode in CAPTURE_MODES else "monitor"
+            new_mode = capture_mode if capture_mode in CAPTURE_MODES else "monitor"
+            if new_mode != self.capture_mode and new_mode in ("region", "camera_only", "image"):
+                self.wgc_engine.stop()
+            self.capture_mode = new_mode
         if monitor is not None:
             try:
                 self.monitor = max(0, int(monitor))
@@ -983,15 +991,47 @@ class DesktopStreamer:
 
     # ---------------------------------------------------------------- video
     def _close_sct(self):
-        sct = self._sct
-        self._sct = None
+        sct = getattr(self._tls_sct, "sct", None)
+        self._tls_sct.sct = None
         if sct is not None:
             try:
                 sct.close()
             except Exception:
                 pass
+        sct_legacy = self._sct
+        self._sct = None
+        if sct_legacy is not None:
+            try:
+                sct_legacy.close()
+            except Exception:
+                pass
 
-    def _grab_screen(self, region=None):
+    @staticmethod
+    def _has_real_interior_pixels(img: Image.Image | None) -> bool:
+        """Pencere kenarlığı 1px beyaz olup içi %100 siyah olan sahte DirectX/Chrome karelerini reddeder."""
+        if img is None:
+            return False
+        w, h = img.size
+        if w < 24 or h < 24:
+            return img.getbbox() is not None
+        inner = img.crop((w // 10, h // 8, max(w // 10 + 4, w * 9 // 10), max(h // 8 + 4, h * 7 // 8)))
+        if inner.getbbox() is None:
+            return False
+        if np is not None:
+            arr = np.asarray(inner, dtype=np.uint8)
+            return int(arr.max()) > 5
+        return True
+
+    def _grab_screen(self, region=None, allow_wgc: bool = True):
+        # Tier 1: Direct3D11 Windows.Graphics.Capture (Optimus dual-GPU, DX12/Vulkan, HDR, 0 GDI handle!)
+        if allow_wgc and region is None and self.monitor >= 1 and self.wgc_engine.available:
+            wgc_im = self.wgc_engine.grab_monitor(self.monitor)
+            if wgc_im is not None:
+                self._grab_fail_streak = 0
+                self._grab_err_logged = False
+                return wgc_im
+
+        # Tier 2: Thread-Local Clamped MSS (5.0s circuit-breaker only after 3 consecutive failures)
         if mss is None:
             return None
         now = time.time()
@@ -999,31 +1039,44 @@ class DesktopStreamer:
             return None
         img = None
         try:
-            _bind_input_desktop()
-            if self._sct is None:
+            sct = getattr(self._tls_sct, "sct", None)
+            if sct is None:
+                _bind_input_desktop()
                 mss_cls = getattr(mss, "MSS", mss.mss)
-                self._sct = mss_cls()
+                sct = mss_cls()
+                self._tls_sct.sct = sct
+            mons = sct.monitors
             if region is not None:
                 rx, ry, rw, rh = [int(v) for v in region]
-                m = {"left": rx, "top": ry, "width": max(16, rw), "height": max(16, rh)}
+                vmon = mons[0]
+                vx0, vy0 = int(vmon["left"]), int(vmon["top"])
+                vx1, vy1 = vx0 + int(vmon["width"]), vy0 + int(vmon["height"])
+                cl_x0 = max(vx0, min(rx, vx1 - 16))
+                cl_y0 = max(vy0, min(ry, vy1 - 16))
+                cl_x1 = max(cl_x0 + 16, min(rx + max(16, rw), vx1))
+                cl_y1 = max(cl_y0 + 16, min(ry + max(16, rh), vy1))
+                m = {"left": cl_x0, "top": cl_y0, "width": cl_x1 - cl_x0, "height": cl_y1 - cl_y0}
             else:
-                mons = self._sct.monitors
-                m = mons[self.monitor] if self.monitor < len(mons) else mons[0]
-            shot = self._sct.grab(m)
+                idx = self.monitor if 0 <= self.monitor < len(mons) else (1 if len(mons) > 1 else 0)
+                m = mons[idx]
+            shot = sct.grab(m)
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            self._grab_fail_streak = 0
             self._grab_err_logged = False
         except Exception:
             self._close_sct()
-            self._grab_blocked_until = now + 5.0
-            if not self._grab_err_logged:
-                self._grab_err_logged = True
-                try:
-                    self.on_status("Ekran yakalama engellendi (sandbox/kilitli ekran) — test görüntüsü aktif")
-                except Exception:
-                    pass
+            self._grab_fail_streak += 1
+            if self._grab_fail_streak >= 3:
+                self._grab_blocked_until = now + 5.0
+                if not self._grab_err_logged:
+                    self._grab_err_logged = True
+                    try:
+                        self.on_status("Ekran yakalama engellendi (kilitli ekran/UAC) — 5sn koruma devrede")
+                    except Exception:
+                        pass
             return None
         if img is not None and img.getbbox() is None:
-            img = None  # tamamen siyah: kilitli ekran / BitBlt hatası
+            img = None
         return img
 
     def _window_status_card(self, title: str, subtitle: str):
@@ -1107,6 +1160,14 @@ class DesktopStreamer:
                 f"{self.target_window_title or 'Seçili pencere'} küçültüldü",
             )
 
+        # Tier 1: Direct3D11 Windows.Graphics.Capture by exact HWND (captures Chrome, Discord, DX11/DX12, Vulkan, Optimus!)
+        if self.wgc_engine.available:
+            wgc_win = self.wgc_engine.grab_window(hwnd)
+            if self._has_real_interior_pixels(wgc_win):
+                self._last_window_img = wgc_win
+                self._grab_err_logged = False
+                return wgc_win
+
         if now < self._grab_blocked_until:
             return self._last_window_img
 
@@ -1164,20 +1225,30 @@ class DesktopStreamer:
             bmi.biCompression = 0  # BI_RGB
 
             img = None
+            # Tier 2: PrintWindow + İç İstemci Alanı Siyah-Ekran Doğrulaması
             if u32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
                 lines = g32.GetDIBits(hdc_mem, hbmp, 0, wh, buf, ctypes.byref(bmi), 0)
                 if lines > 0:
                     cand = Image.frombytes("RGB", (ww, wh), buf.raw, "raw", "BGRX")
-                    if cand.getbbox() is not None:
+                    if self._has_real_interior_pixels(cand):
                         img = cand
 
             if img is None:
-                # DX/OpenGL pencereler için saf SRCCOPY yedeği (CAPTUREBLT YASAK)
+                # Tier 3: DWM Görünür Ekran Bölgesi Yakalama + saf SRCCOPY yedeği
+                rx0 = int(er.left) if has_ext else int(wr.left)
+                ry0 = int(er.top) if has_ext else int(wr.top)
+                rw0 = int(er.right - er.left) if has_ext else ww
+                rh0 = int(er.bottom - er.top) if has_ext else wh
+                dwm_crop = self._grab_screen(region=(rx0, ry0, rw0, rh0), allow_wgc=False)
+                if self._has_real_interior_pixels(dwm_crop):
+                    self._last_window_img = dwm_crop
+                    self._grab_err_logged = False
+                    return dwm_crop
                 if g32.BitBlt(hdc_mem, 0, 0, ww, wh, hdc_screen, int(wr.left), int(wr.top), _SRCCOPY):
                     lines = g32.GetDIBits(hdc_mem, hbmp, 0, wh, buf, ctypes.byref(bmi), 0)
                     if lines > 0:
                         cand = Image.frombytes("RGB", (ww, wh), buf.raw, "raw", "BGRX")
-                        if cand.getbbox() is not None:
+                        if self._has_real_interior_pixels(cand):
                             img = cand
 
             if img is None:
@@ -1220,10 +1291,18 @@ class DesktopStreamer:
             self.test_pattern_active = True
             return self._test_pattern()
         src = None
-        if mode == "window":
+        if mode == "game_auto":
+            fg_hwnd, fg_title = self.wgc_engine.detect_foreground_game_hwnd(os.getpid())
+            if fg_hwnd:
+                if fg_title and fg_title != self.target_window_title:
+                    self.target_window_title = fg_title
+                src = self._grab_window(fg_hwnd)
+            if src is None:
+                src = self._grab_screen()
+        elif mode == "window":
             src = self._grab_window(self.target_hwnd)
         elif mode == "region" and self.crop_rect is not None:
-            src = self._grab_screen(region=self.crop_rect)
+            src = self._grab_screen(region=self.crop_rect, allow_wgc=False)
         else:
             src = self._grab_screen()
         self.test_pattern_active = src is None
@@ -1665,11 +1744,23 @@ class DesktopStreamer:
         if cv2 is None or idx < 0:
             return None
         cap = None
-        backends = ((idx, cv2.CAP_DSHOW),) if sys.platform == "win32" else ((idx,),)
+        if sys.platform == "win32":
+            backends = []
+            if hasattr(cv2, "CAP_DSHOW"):
+                backends.append((idx, cv2.CAP_DSHOW))
+            if hasattr(cv2, "CAP_MSMF"):
+                backends.append((idx, cv2.CAP_MSMF))
+            backends.append((idx,))
+        else:
+            backends = [(idx,)]
         for args in backends:
             try:
                 cap = cv2.VideoCapture(*args)
                 if cap is not None and cap.isOpened():
+                    try:
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    except Exception:
+                        pass
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_W)
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_H)
                     cap.set(cv2.CAP_PROP_FPS, CAM_FPS)
@@ -1677,7 +1768,9 @@ class DesktopStreamer:
                         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     except Exception:
                         pass
-                    return cap
+                    ok, test_frame = cap.read()
+                    if ok and test_frame is not None and test_frame.size > 0:
+                        return cap
             except Exception:
                 pass
             if cap is not None:
@@ -2094,6 +2187,7 @@ class DesktopStreamer:
                 target_interval = max(interval, 0.2) if self.test_pattern_active else interval
                 time.sleep(max(0.0, target_interval - (time.time() - t0)))
         finally:
+            self.wgc_engine.stop()
             self._close_sct()
             self._close_win_gdi()
 

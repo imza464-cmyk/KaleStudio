@@ -38,6 +38,7 @@ LAYOUT_OPTIONS = (
 )
 CAPTURE_OPTIONS = (
     ("🖥️ Monitör", "monitor"),
+    ("🎮 Oto Oyun", "game_auto"),
     ("🪟 Pencere", "window"),
     ("✂️ Bölge", "region"),
     ("🎥 Sadece Kamera", "camera_only"),
@@ -915,8 +916,25 @@ class StudioApp(tk.Tk):
                        fill=CYAN, font=("Segoe UI", 16, "bold"))
         state = {"x0": 0, "y0": 0, "rect": None, "lbl": None}
 
+        def _phys_cursor():
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                pt = wintypes.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                    return int(pt.x), int(pt.y)
+            except Exception:
+                pass
+            return int(ev_last[0]), int(ev_last[1])
+
+        ev_last = [0, 0]
+
         def on_down(ev):
+            ev_last[0], ev_last[1] = ev.x_root, ev.y_root
+            px0, py0 = _phys_cursor()
             state["x0"], state["y0"] = ev.x, ev.y
+            state["px0"], state["py0"] = px0, py0
             if state["rect"]:
                 cv.delete(state["rect"])
             if state["lbl"]:
@@ -934,17 +952,20 @@ class StudioApp(tk.Tk):
             cv.itemconfigure(state["lbl"], text=f"{abs(ev.x - x0)} x {abs(ev.y - y0)}")
 
         def on_up(ev):
-            x0, y0 = state["x0"], state["y0"]
-            rx = vx + min(x0, ev.x)
-            ry = vy + min(y0, ev.y)
-            rw = abs(ev.x - x0)
-            rh = abs(ev.y - y0)
+            ev_last[0], ev_last[1] = ev.x_root, ev.y_root
+            px1, py1 = _phys_cursor()
+            px0, py0 = state.get("px0", vx + state["x0"]), state.get("py0", vy + state["y0"])
+            rx = min(px0, px1)
+            ry = min(py0, py1)
+            rw = abs(px1 - px0)
+            rh = abs(py1 - py0)
             ov.destroy()
             if rw >= 32 and rh >= 32:
                 self.cap_mode_var.set("region")
                 self.streamer.set_capture_source(capture_mode="region", crop_rect=(rx, ry, rw, rh))
                 self.region_lbl.configure(text=f"Bölge: ({rx}, {ry}) • {rw}x{rh}", fg=CYAN)
                 self._status(f"✂️ Özel bölge yakalama aktif: {rw}x{rh}")
+                self._schedule_profile_save()
             else:
                 self._status("Bölge seçimi iptal edildi (çok küçük alan)")
 
@@ -982,7 +1003,11 @@ class StudioApp(tk.Tk):
             self._choose_image_source()
             return
         self.streamer.set_capture_source(capture_mode=mode)
-        self._status(f"🎯 Yayın kaynağı değiştirildi: {mode}")
+        if mode == "game_auto":
+            self._status("🎮 Otomatik Oyun Yakalama aktif (Direct3D11 WGC): Oyuna geçtiğiniz an otomatik kilitlenir!")
+        else:
+            self._status(f"🎯 Yayın kaynağı değiştirildi: {mode} ({self.streamer.wgc_engine.active_backend})")
+        self._schedule_profile_save()
 
     def _select_scene(self, mode: str):
         self.streamer.set_scene(mode)
